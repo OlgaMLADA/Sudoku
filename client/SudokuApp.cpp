@@ -13,8 +13,25 @@
 #endif
 
 SudokuApp::SudokuApp() : m_window(sf::VideoMode(700, 760), "Sudoku") {
-    if (!m_font.loadFromFile("fonts/DejaVuSans.ttf")) {
-        std::cerr << "Font not found!\n";
+    const char* fontPaths[] = {
+        "fonts/DejaVuSans.ttf",
+        "DejaVuSans.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/tahoma.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf"
+    };
+    bool fontLoaded = false;
+    for (const char* p : fontPaths) {
+        if (m_font.loadFromFile(p)) {
+            std::cout << "Loaded font: " << p << "\n";
+            fontLoaded = true;
+            break;
+        }
+    }
+    if (!fontLoaded) {
+        std::cerr << "Font not found in any path!\n";
     }
     m_status = T("gui.waiting");
 
