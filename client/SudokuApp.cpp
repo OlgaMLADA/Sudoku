@@ -12,6 +12,20 @@
 #include <unistd.h>
 #endif
 
+//Что делает при создании приложения:
+//1.Создаёт окно SFML 700×760 с заголовком "Sudoku".
+//2.Загружает шрифт: перебирает пути fontPaths — сначала локальные(fonts / DejaVuSans.ttf), 
+// затем системные(C : / Windows / Fonts / arial.ttf, Linux / macOS).
+// Как только m_font.loadFromFile(p) вернул true — печатает "Loaded font: ..." и выходит из цикла.
+// Если ни один не подошёл — выводит ошибку.
+//3.Устанавливает начальный статус m_status = T("gui.waiting") («Ожидание сервера...»).
+//4.Инициализирует сеть :
+//На Windows вызывает WSAStartup.
+//Создаёт UDP - сокет socket(AF_INET, SOCK_DGRAM, 0).
+//Заполняет адрес сервера : 127.0.0.1, порт 8080.
+//Отправляет стартовый пакет MsgType::ReqNewGame(«дай новую игру»).
+//5.Запускает фоновый поток m_netThread на функцию networkLoop() — чтобы приём пакетов не тормозил отрисовку окна.
+
 SudokuApp::SudokuApp() : m_window(sf::VideoMode(700, 760), "Sudoku") {
     const char* fontPaths[] = {
         "fonts/DejaVuSans.ttf",
@@ -52,6 +66,11 @@ SudokuApp::SudokuApp() : m_window(sf::VideoMode(700, 760), "Sudoku") {
     m_netThread = std::thread(&SudokuApp::networkLoop, this);
 }
 
+//Вызывается при закрытии окна/программы:
+//Ставит флаг m_running = false — даёт сигнал сетевому потоку завершиться.
+//m_netThread.join() — дожидается окончания потока.
+//Закрывает сокет closesocket и вызывает WSACleanup() (на Windows).
+
 SudokuApp::~SudokuApp() {
     m_running = false;
     if (m_netThread.joinable()) m_netThread.join();
@@ -62,74 +81,107 @@ SudokuApp::~SudokuApp() {
 #endif
 }
 
-void SudokuApp::sendPacket(const Packet& pkt) {
+void SudokuApp::sendPacket(const Packet& pkt) { //Отправляет UDP-пакет на сервер: 
+                                                //Вызывает sendto(...) с адресом m_serverAddr(127.0.0.1:8080).
+                                                //Передаёт сырые байты структуры Packet(её размер sizeof(Packet)).
+                                                //Используется и для стартового запроса игры, и для отправки ходов.
     sendto(m_sock, (const char*)&pkt, sizeof(Packet), 0,
         (struct sockaddr*)&m_serverAddr, sizeof(m_serverAddr));
 }
 
-void SudokuApp::networkLoop() {
-    Packet pkt;
-    sockaddr_in from; socklen_t fromLen = sizeof(from);
-    while (m_running) {
+void SudokuApp::networkLoop() {     //  Определение метода класса SudokuApp. Выполняется в отдельном потоке (m_netThread), запущенном в конструкторе.     
+    Packet pkt;     //Локальная переменная для приёма одного UDP-пакета. Сюда recvfrom запишет байты, пришедшие от сервера.
+    sockaddr_in from; socklen_t fromLen = sizeof(from); //from — структура, куда recvfrom запишет адрес и порт отправителя (сервера).
+      //fromLen — размер этой структуры; recvfrom принимает его по указателю и может изменить.
+      //(Нюанс: в Windows MSVC иногда нужен int fromLen, а не socklen_t.И перед каждым recvfrom в цикле лучше снова писать fromLen = sizeof(from);.)
+    while (m_running) { //Бесконечный цикл, пока приложение живо. m_running — std::atomic<bool>, изначально true; деструктор ставит false, чтобы поток завершился.
+        //Блокирующий приём UDP-датаграммы:
+        //m_sock — сокет клиента;
+        //(char*)&pkt — буфер, куда положить данные;
+        //sizeof(Packet) — максимальный размер буфера;
+        // 0 — флаги;
+        //(struct sockaddr*)&from и& fromLen — куда записать адрес отправителя.
+        //Возвращает число принятых байт, -1 / SOCKET_ERROR при ошибке или таймауте.
         int bytes = recvfrom(m_sock, (char*)&pkt, sizeof(Packet), 0, (struct sockaddr*)&from, &fromLen);
-        if (bytes == sizeof(Packet)) {
-            std::lock_guard<std::mutex> lock(m_boardMutex);
-            if (pkt.type == MsgType::ResState) {
+        if (bytes == sizeof(Packet)) { //Проверка, что пришёл ровно один целый Packet, а не обрывок/мусор. 
+            //Если размер не совпал (например, sizeof(Packet) на клиенте и сервере разный) — пакет молча игнорируется, и клиент остаётся в «Ожидании сервера...».
+            std::lock_guard<std::mutex> lock(m_boardMutex); //Захват мьютекса на время обработки пакета. 
+            //Нужен, чтобы фоновый поток не менял m_board, m_fixed, m_solved, m_status одновременно с draw() или onKey(). Освобождается автоматически при выходе из блока if (bytes == ...) (RAII).
+            if (pkt.type == MsgType::ResState) { //Ветка «сервер прислал состояние поля» (новый пазл, ответ на ход или результат генерации).
                 for (int r = 0; r < 9; ++r) {
                     for (int c = 0; c < 9; ++c) {
                         m_board.setRaw(r, c, pkt.grid[r][c]);
                         m_fixed[r][c] = pkt.fixed[r][c] != 0;
                     }
                 }
-                if (m_board.isComplete()) {
-                    m_solved = true;
-                    m_status = T("gui.status.solved");
+                if (m_board.isComplete()) { //метод SudokuBoard проверяет: нет пустых клеток и нет дублей в строках, столбцах и блоках 3×3.
+                    m_solved = true; //помечает игру как решённую
+                    m_status = T("gui.status.solved"); //берёт из Local строку «Поздравляем! Судоку решено!».
                 }
                 else {
-                    m_status = T("gui.status.ok");
+                    m_status = T("gui.status.ok"); //если поле ещё не заполнено, ставит статус «Всё верно: конфликтов и ошибок нет».
                 }
             }
-            else if (pkt.type == MsgType::ResError) {
-                m_status = T("gui.status.rule");
+            else if (pkt.type == MsgType::ResError) { //Ветка «сервер отклонил ход игрока» (например, цифра нарушает правило или клетка фиксированная).
+                m_status = T("gui.status.rule"); //Устанавливает статус «Нарушение правил: цифра уже есть в строке/столбце/квадрате».
             }
         }
     }
 }
 
-void SudokuApp::run() {
-    while (m_window.isOpen()) {
-        sf::Event ev;
-        while (m_window.pollEvent(ev)) {
-            if (ev.type == sf::Event::Closed) m_window.close();
-            else if (ev.type == sf::Event::MouseButtonPressed && ev.mouseButton.button == sf::Mouse::Left) {
+void SudokuApp::run() { //Точка входа в главный цикл приложения. Вызывается из main() после создания объекта SudokuApp и загрузки шрифта/сокета.
+    while (m_window.isOpen()) { //Главный цикл программы. Пока окно SFML открыто, каждый кадр:
+                                //обрабатываются события, рисуется новый кадр.
+                                //Когда пользователь закрывает окно, isOpen() становится false, и цикл завершается.
+        sf::Event ev;       //Локальная переменная для хранения одного события SFML (закрытие, клик, нажатие клавиши и т. д.).
+        while (m_window.pollEvent(ev)) {    //Извлекает из очереди SFML все накопившиеся события по одному. 
+            //pollEvent возвращает true, пока очередь не пуста. Внутренний while нужен, чтобы за один кадр обработать сразу все события (например, быстрое нажатие нескольких клавиш).
+            if (ev.type == sf::Event::Closed) m_window.close(); //Обработка нажатия на крестик окна. Закрывает окно; на следующей итерации внешнего while m_window.isOpen() вернёт false.
+            else if (ev.type == sf::Event::MouseButtonPressed && ev.mouseButton.button == sf::Mouse::Left) { //Проверяет, что:
+                //это событие нажатия кнопки мыши(MouseButtonPressed),нажата именно левая кнопка(sf::Mouse::Left).
+                //Если да — переходит к обработке клика по доске.
+                
                 // Обработка клика по доске
-                int x = ev.mouseButton.x, y = ev.mouseButton.y;
-                if (x >= 98 && x < 98 + 504 && y >= 70 && y < 70 + 504) {
-                    std::lock_guard<std::mutex> lock(m_boardMutex);
-                    m_selC = (x - 98) / 56;
-                    m_selR = (y - 70) / 56;
+                int x = ev.mouseButton.x, y = ev.mouseButton.y;//Достаёт пиксельные координаты курсора в момент клика. Начало координат (0, 0) — левый верхний угол окна.
+                if (x >= 98 && x < 98 + 504 && y >= 70 && y < 70 + 504) {//Проверка, попал ли клик внутрь поля 9×9:
+                    //98 — отступ доски от левого края окна(BOARD_X);70 — отступ сверху(BOARD_Y);504 — ширина / высота доски(9 * 56, где 56 — размер клетки CELL).
+                    //Если клик вне доски — координаты выбора не меняются.
+                    std::lock_guard<std::mutex> lock(m_boardMutex);//Захват мьютекса на время изменения m_selC и m_selR. 
+                     //Это защищает данные от гонки с фоновым сетевым потоком networkLoop(), который тоже может обращаться к состоянию игры. Мьютекс автоматически освободится при выходе из блока if.
+                    m_selC = (x - 98) / 56; //Вычисляет индекс столбца (0..8): вычитаем отступ 98, получаем координату внутри доски;
+                    //целочисленно делим на ширину клетки 56. Пример: клик в x = 98 →(0) / 56 = 0 (первый столбец); x = 153 → 55 / 56 = 0; x = 154 → 56 / 56 = 1 (второй столбец).
+                    m_selR = (y - 70) / 56;//То же самое для строки, но с вертикальным отступом 70.
                 }
             }
-            else if (ev.type == sf::Event::KeyPressed) onKey(ev.key.code);
+            else if (ev.type == sf::Event::KeyPressed) onKey(ev.key.code);//Если событие — нажатие клавиши, вызывает onKey(...) 
+            //и передаёт код нажатой клавиши. Внутри onKey уже определяется, цифра это (1..9), 
+            //Backspace или что-то другое, и при необходимости отправляется пакет ReqMove серверу.
         }
-        draw();
+        draw(); //отрисовка
     }
 }
 
-void SudokuApp::onKey(sf::Keyboard::Key key) {
-    if (m_selR < 0) return;
-    std::lock_guard<std::mutex> lock(m_boardMutex);
-    if (m_fixed[m_selR][m_selC] || m_solved) return;
+void SudokuApp::onKey(sf::Keyboard::Key key) {//Определение метода. Вызывается из run() при получении события sf::Event::KeyPressed; параметр key — код нажатой клавиши.
+    if (m_selR < 0) return;//Проверка, выбрана ли какая-нибудь клетка. Изначально m_selR = -1 (и m_selC = -1), пока игрок не кликнул по доске. Если клетка не выбрана — клавиатурный ввод игнорируется.
+    std::lock_guard<std::mutex> lock(m_boardMutex);//Захват мьютекса на всю оставшуюся часть функции. 
+    //Нужен, чтобы фоновый поток networkLoop() не изменил m_fixed, m_solved, m_board во время проверок. Освободится автоматически при выходе из функции (RAII).
+    if (m_fixed[m_selR][m_selC] || m_solved) return;//Запрет ввода в двух случаях:
+    //m_fixed[r][c] == true — клетка задана изначально, её менять нельзя;
+    //m_solved == true — судоку уже решено / показано решение. В обоих случаях функция тихо завершается.
 
-    int v = -1;
+    int v = -1; //Переменная для значения, которое нужно отправить: 1..9 — поставить цифру, 0 — очистить клетку, -1 — «клавиша не относится к вводу цифр».
     if (key >= sf::Keyboard::Num1 && key <= sf::Keyboard::Num9) v = key - sf::Keyboard::Num1 + 1;
+    //Если нажата цифра верхнего ряда (1..9): В SFML перечисления Num1..Num9 идут подряд с шагом 1;
+    //key - sf::Keyboard::Num1 даёт 0..8;+1 превращает в 1..9. Пример: Num5 - Num1 + 1 = 4 + 1 = 5.
     else if (key >= sf::Keyboard::Numpad1 && key <= sf::Keyboard::Numpad9) v = key - sf::Keyboard::Numpad1 + 1;
-    else if (key == sf::Keyboard::BackSpace) v = 0;
+    //То же самое для цифрового блока (NumPad справа). Нужно, потому что коды клавиш там отдельные (Numpad1..Numpad9).
+    else if (key == sf::Keyboard::BackSpace) v = 0;//BackSpace трактуется как «очистить клетку». Значение 0 совпадает с SudokuBoard::EMPTY.
 
-    if (v >= 0) {
-        Packet pkt{}; pkt.type = MsgType::ReqMove;
-        pkt.r = m_selR; pkt.c = m_selC; pkt.val = v;
-        sendPacket(pkt);
+    if (v >= 0) { //Если v осталось -1 (например, нажали Shift, Enter, A), ничего не отправляем. Иначе формируем ход.
+        Packet pkt{}; pkt.type = MsgType::ReqMove; //Packet pkt{}; — value-инициализация: все поля структуры обнуляются (grid, fixed и прочее — нули), чтобы в сеть не ушёл мусор.
+        //pkt.type = MsgType::ReqMove; — тип пакета «запрос хода».
+        pkt.r = m_selR; pkt.c = m_selC; pkt.val = v; //Заполняются координаты выбранной клетки (0..8) и значение (0..9).
+        sendPacket(pkt); //Отправка пакета на сервер (127.0.0.1:8080).
     }
 }
 
