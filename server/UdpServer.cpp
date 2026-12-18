@@ -13,82 +13,129 @@
 #include <unistd.h>
 #endif
 
-UdpServer::UdpServer(uint16_t port) : m_port(port) {
+UdpServer::UdpServer(uint16_t port) : m_port(port) { //Конструктор класса UdpServer. Принимает номер порта (8080), сохраняет его в поле m_port через список инициализации.
 #ifdef _WIN32
-    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa); //WSADATA wsa; — структура, куда WinSock запишет информацию о версии и состоянии библиотеки.
+    //WSAStartup(MAKEWORD(2, 2), &wsa) — инициализирует WinSock версии 2.2.Без этого вызова socket(),
+    // bind(), sendto(), recvfrom() на Windows не работают(вернут SOCKET_ERROR).MAKEWORD(2, 2) кодирует запрошенную версию : старший байт — 2, младший — 2.
 #endif
-    m_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    m_sock = socket(AF_INET, SOCK_DGRAM, 0); //Создаёт UDP-сокет: AF_INET — семейство IPv4 - адресов;
+    //SOCK_DGRAM — тип сокета(датаграммы, т.е.UDP); 0 — протокол выбирается автоматически(для SOCK_DGRAM это UDP).
+    //Результат сохраняется в m_sock.
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(m_port);
-    bind(m_sock, (struct sockaddr*)&addr, sizeof(addr));
+    sockaddr_in addr{}; //Создаёт структуру для IPv4-адреса (sin_-поля). Фигурные скобки {} обнуляют все поля — это важно, чтобы в структуре не осталось мусора.
+    addr.sin_family = AF_INET;//Указывает семейство адреса — IPv4 (то же, что и у сокета).
+    addr.sin_addr.s_addr = INADDR_ANY;//INADDR_ANY (обычно 0.0.0.0) означает «слушать на всех сетевых интерфейсах»: локальный 127.0.0.1, LAN-адрес и т. д. 
+    //Если бы здесь было inet_addr("127.0.0.1"), сервер принимал бы только локальные соединения.
+    addr.sin_port = htons(m_port);//Переводит номер порта из порядка байт хоста (little-endian на x86/ARM) в сетевой порядок (big-endian). Без htons сервер слушал бы не тот порт (например, 8080 превратилось бы в 36895).
+    bind(m_sock, (struct sockaddr*)&addr, sizeof(addr));//Привязывает сокет к локальному адресу и порту. 
+    //После этого ОС начинает доставлять входящие UDP-пакеты на этот порт в наш сокет. 
+    //Приведение (struct sockaddr*) нужно, потому что bind принимает обобщённый тип, а мы передаём IPv4-специфичную структуру.
 }
 
-UdpServer::~UdpServer() {
+UdpServer::~UdpServer() { //вызывается при уничтожении объекта сервера (по завершении программы или выходе из области видимости).
 #ifdef _WIN32
-    closesocket(m_sock); WSACleanup();
+    closesocket(m_sock); WSACleanup(); //closesocket(m_sock) — освобождает сокет, 
+    //закрывает порт 8080. WSACleanup() — завершает работу WinSock, освобождает ресурсы, выделенные WSAStartup.
 #else
     close(m_sock);
 #endif
 }
 
-void UdpServer::run() {
-    Packet inPkt, outPkt;
-    sockaddr_in clientAddr;
-    socklen_t clientLen = sizeof(clientAddr);
+void UdpServer::run() { //Главный метод сервера. Вызывается из main() после создания UdpServer и работает, пока программа не будет остановлена.
+    Packet inPkt, outPkt; //inPkt — сюда recvfrom запишет входящий пакет от клиента;
+                          //outPkt — сюда processPacket положит ответ, который затем уйдёт через sendto.
+    sockaddr_in clientAddr; //Структура, в которую recvfrom запишет адрес и порт клиента, приславшего пакет. 
+    //Позже этот же адрес используется в sendto, чтобы ответить именно ему.
+    socklen_t clientLen = sizeof(clientAddr);//Размер структуры clientAddr. Передаётся в recvfrom по указателю.
 
-    while (true) {
-        int bytes = recvfrom(m_sock, (char*)&inPkt, sizeof(Packet), 0,
-            (struct sockaddr*)&clientAddr, &clientLen);
-        if (bytes != sizeof(Packet)) continue;
+    while (true) {  //Бесконечный цикл приёма пакетов. Сервер живёт, пока его не завершат принудительно. Условия выхода по флагу здесь нет.
+        int bytes = recvfrom(m_sock, (char*)&inPkt, sizeof(Packet), 0, //Блокирующее ожидание UDP-пакета на сокете m_sock:
+        //(char*)&inPkt — буфер, куда записать данные; sizeof(Packet) — максимальный размер буфера;0 — флаги;
+        (struct sockaddr*)&clientAddr, &clientLen);//(struct sockaddr*)&clientAddr и& clientLen — куда записать адрес / порт отправителя и его размер.
+        //Возвращает количество принятых байт(или - 1 / SOCKET_ERROR при ошибке).
+        if (bytes != sizeof(Packet)) continue; //Если размер принятых данных не совпадает с ожидаемым sizeof(Packet) 
+        //(обрывок, ошибка, таймаут), //пакет игнорируется, и цикл переходит к следующей итерации — ждать новый пакет.
 
-        char ipStr[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, INET_ADDRSTRLEN);
-        std::string clientIp(ipStr);
+        char ipStr[INET_ADDRSTRLEN]; //Буфер для текстового представления IPv4-адреса. INET_ADDRSTRLEN — стандартная константа (16 байт: "255.255.255.255" + нулевой терминатор).
+        inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, INET_ADDRSTRLEN);//Конвертирует бинарный IPv4-адрес из clientAddr.sin_addr в строку вида "127.0.0.1" и записывает в ipStr. Параметр AF_INET указывает семейство адресов.
+        std::string clientIp(ipStr);//Оборачивает C-строку в std::string для удобной передачи в processPacket.
 
-        processPacket(inPkt, outPkt, clientIp);
+        processPacket(inPkt, outPkt, clientIp); //Вся бизнес-логика сервера:
+        //разбирает тип пакета(ReqNewGame, ReqMove и т.д.); при необходимости генерирует пазл / проверяет ход;
+        //заполняет outPkt ответом(ResState или ResError). clientIp может использоваться для хранения отдельной сессии(текущее поле и решение) на каждого клиента.
 
-        sendto(m_sock, (const char*)&outPkt, sizeof(Packet), 0,
+        sendto(m_sock, (const char*)&outPkt, sizeof(Packet), 0, //Отправляет outPkt обратно по адресу clientAddr (тот самый клиент, от которого пришёл запрос) и порту, 
+        //который ОС записала в clientAddr.sin_port. Это ключевой момент для UDP-сервера: без сохранения clientAddr ответ ушёл бы «в никуда».
             (struct sockaddr*)&clientAddr, clientLen);
     }
 }
 
-void UdpServer::processPacket(const Packet& in, Packet& out, const std::string& clientIp) {
-    memset(&out, 0, sizeof(Packet));
+void UdpServer::processPacket(const Packet& in, Packet& out, const std::string& clientIp) { //
+    //Определение метода сервера, который решает, что делать с пришедшим пакетом и чем ответить.
+    //const Packet& in — входящий пакет от клиента(только для чтения);
+    //Packet& out — буфер для ответного пакета(заполняется внутри функции);
+    //const std::string& clientIp — IP - адрес клиента в виде строки("127.0.0.1"), по нему определяется сессия.
+    memset(&out, 0, sizeof(Packet)); //Полностью обнуляет структуру ответа. Это важно:
+    //во всех полях out(включая массивы grid и fixed) не останется случайного мусора;
+    //если какие - то поля не будут заполнены ниже, клиент получит 0, а не непредсказуемые значения;
+    //служебные байты выравнивания структуры тоже обнуляются.
 
-    if (in.type == MsgType::ReqNewGame) {
-        Session& s = m_sessions[clientIp];
-        s.board = m_generator.generatePuzzle(45, s.solution);
-        s.valid = true;
+    if (in.type == MsgType::ReqNewGame) { //Проверка типа входящего пакета: если клиент запросил новую игру — выполняем генерацию и отправляем поле.
+        Session& s = m_sessions[clientIp];//Достаёт (или создаёт, если ещё нет) объект сессии для данного IP из ассоциативного контейнера m_sessions (вероятно, std::map<std::string, Session>).
+        //Возвращается ссылка (Session&), чтобы изменения ниже сохранились в контейнере;
+        //ключ — IP - адрес клиента, поэтому каждый клиент имеет своё поле и своё решение.
+        s.board = m_generator.generatePuzzle(45, s.solution); //Генерирует новую головоломку:
+        //45 — количество пустых клеток(сложность «средне»);
+        //возвращаемое значение — пазл, который сохраняется в s.board(текущее состояние игры для клиента);
+        //s.solution передаётся по ссылке и заполняется эталонным полным решением(нужно для последующей проверки ходов).
+        s.valid = true; //Помечает сессию как активную — у клиента теперь есть сгенерированная игра.
 
-        out.type = MsgType::ResState;
-        for (int r = 0; r < 9; ++r) {
-            for (int c = 0; c < 9; ++c) {
-                int v = s.board.get(r, c);
-                out.grid[r][c] = v;
-                out.fixed[r][c] = (v != 0) ? 1 : 0;
+        out.type = MsgType::ResState; //Тип ответа — «состояние поля». Клиент в networkLoop() увидит MsgType::ResState и обновит доску.
+        for (int r = 0; r < 9; ++r) { //Внешний цикл по строкам поля (0..8).
+            for (int c = 0; c < 9; ++c) { //Внутренний цикл по столбцам (0..8). Вместе циклы перебирают все 81 клетку.
+                int v = s.board.get(r, c);//Берёт цифру из текущего поля сессии для клетки (r, c). 0 означает пустую клетку, 1..9 — заданную изначально цифру.
+                out.grid[r][c] = v; //Копирует эту цифру в ответный пакет. Клиент при получении запишет её в свою m_board.
+                out.fixed[r][c] = (v != 0) ? 1 : 0;//Устанавливает признак «фиксированная клетка»:
+                //если v != 0 — цифра была дана изначально, клиент не должен её менять(1);
+                //если v == 0 — клетка пустая, игрок может ввести туда цифру(0).
+                //Тернарный оператор(условие) ? A : B возвращает A, если условие истинно, иначе B.В Packet поле fixed имеет тип uint8_t, поэтому и пишем 1 / 0.
+
+
             }
         }
     }
-    else if (in.type == MsgType::ReqMove && m_sessions.count(clientIp)) {
-        Session& s = m_sessions[clientIp];
-        int r = in.r, c = in.c, v = in.val;
+    else if (in.type == MsgType::ReqMove && m_sessions.count(clientIp)) { //Ветка срабатывает, если выполнены два условия:
+        //Клиент прислал пакет с типом ReqMove(«сделать ход»).
+        //Для данного clientIp уже существует сессия(m_sessions.count(clientIp) > 0).Если игрок прислал ход до запроса новой игры(ReqNewGame), сессии нет — пакет игнорируется.
+        Session& s = m_sessions[clientIp]; //Получает ссылку на сессию клиента. Ссылка нужна, чтобы изменения (s.board.setRaw(...)) сохранились внутри m_sessions. 
+        //Поскольку перед этим проверено count(...), оператор [] не создаст новую пустую сессию, а вернёт существующую.
+        int r = in.r, c = in.c, v = in.val;//Достаёт из входящего пакета координаты и значение в локальные переменные r, c, v — чтобы не писать in.r каждый раз.
 
-        if (r >= 0 && r < 9 && c >= 0 && c < 9 && v >= 0 && v <= 9) {
+        if (r >= 0 && r < 9 && c >= 0 && c < 9 && v >= 0 && v <= 9) {//Валидация диапазонов:
+            //строка и столбец в пределах 0..8;
+            //значение в пределах 0..9 (0 — очистка клетки, 1..9 — цифра).
+            //Если клиент прислал мусор(например, r = 100), код не пойдёт в обработку — защита от выхода за границы массива grid[9][9].
+
             // Проверяем ход по правилам судоку и по эталонному решению
-            if (v == 0 || (s.board.isValid(r, c, v) && s.solution.get(r, c) == v)) {
-                s.board.setRaw(r, c, v);
-                out.type = MsgType::ResState;
-                for (int i = 0; i < 9; ++i)
-                    for (int j = 0; j < 9; ++j) {
-                        out.grid[i][j] = s.board.get(i, j);
-                        out.fixed[i][j] = (s.solution.get(i, j) == s.board.get(i, j)) ? 1 : 0; // В этой упрощенной логике fixed = правильный
+            //Ход принимается, если:
+            //v == 0 — игрок очищает клетку(особый случай, проверка правил не нужна);
+            //или одновременно выполняются :
+            //s.board.isValid(r, c, v) — цифра не нарушает правил судоку на текущем поле(нет такой же в строке, столбце, блоке 3×3);
+            //s.solution.get(r, c) == v — цифра совпадает с эталонным решением(сервер знает правильный ответ и проверяет строго по нему).
+            if (v == 0 || (s.board.isValid(r, c, v) && s.solution.get(r, c) == v)) { 
+                s.board.setRaw(r, c, v); //Применяет ход: записывает v в клетку (r, c) текущего поля сессии. При v == 0 клетка очищается.
+                out.type = MsgType::ResState;//Тип ответа — «состояние поля». Клиент обновит доску новыми данными.
+                for (int i = 0; i < 9; ++i) //цикл по строкам.
+                    for (int j = 0; j < 9; ++j) { //цикл по столбцам
+                        out.grid[i][j] = s.board.get(i, j); //копирует текущую цифру в ответ.
+                        out.fixed[i][j] = (s.solution.get(i, j) == s.board.get(i, j)) ? 1 : 0; // вычисляет признак «фиксированная клетка»: 
+                        //1, если текущее значение совпало с эталоном, иначе 0.
                     }
             }
             else {
-                out.type = MsgType::ResError;
+                out.type = MsgType::ResError;//Если ход не прошёл проверку (нарушает правила или не совпадает с решением), 
+                //сервер отвечает ResError. Клиент в networkLoop() на этот тип ставит статус «Нарушение правил...», доску не меняет.
             }
         }
     }
